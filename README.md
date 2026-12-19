@@ -21,7 +21,7 @@
   - Python (`.py`)
 - **Auto-Spawn Background Daemon:** Menjalankan perintah apa pun (seperti `ghive start`) otomatis menyalakan daemon `ghived` jika belum aktif.
 - **Auto-Restart & Crash Loop Protection:** Menangkap exit code $\ne 0$ dan menerapkan _Exponential Backoff with Jitter_ untuk mencegah CPU thrashing.
-- **Cluster Mode & Zero-Downtime Hot Reload:** Menjalankan worker di beberapa core CPU sekaligus (`-i max`) dan melakukan rolling update tanpa koneksi terputus (`ghive reload`).
+- **Cluster Mode & Zero-Downtime Hot Reload:** Menjalankan worker di beberapa core CPU sekaligus (`-i max`) atau `fork` mode dengan L4 proxy (`--cluster-proxy`), lalu melakukan rolling reload dual-slot port dengan readiness probe dan connection draining tanpa koneksi terputus (`ghive reload`).
 - **Max Memory Watchdog:** Memantau konsumsi RAM setiap worker secara real-time via `sysinfo`. Merestart otomatis saat ambang batas memori terlampaui (`--max-memory-restart`).
 - **Watch & Reload:** Memantau perubahan file secara event-driven via kernel inotify/kqueue (`--watch`).
 - **Log Management & Streaming:** Non-blocking async ring buffer di memori serta file log terisolasi (`ghive logs <app> -f`).
@@ -30,7 +30,7 @@
 - **Smart Alerting & Webhooks:** Notifikasi instan ke **Discord**, **Telegram**, **Slack**, dan Generic Webhook saat proses crash, memory exceeded, atau deployment result.
 - **Linux Kernel Isolation (cgroups v2 & Sandbox Security):** Pembatasan memori keras (`memory.max`), kuota CPU (`cpu.max`), proteksi fork-bomb (`pids.max`), dan privilege dropping (`setuid`/`setgid`).
 - **Built-in Cron & Job Scheduler:** Menjalankan script periodik berbasis ekspresi cron standar tanpa membutuhkan crontab OS (`ghive cron`).
-- **Zero-Downtime Deployment Workflow:** Pipeline deployment multi-tahap (`ghive deploy <env>`) dengan pre-deploy hook, git pull, post-deploy hook, dan rollback alert.
+- **Zero-Downtime Deployment Workflow:** Pipeline deployment multi-tahap (`ghive deploy <env> --zero-downtime`) dengan atomic symlink release swap (`releases/` + `current`), symlink `shared/.env`, build/hook, reload otomatis, rollback saat gagal, serta pruning rilis lama.
 - **Socket Activation & Scale-to-Zero:** Menghemat konsumsi RAM hingga 100% pada aplikasi idle dengan menahan port TCP dan menyalakan worker secara instan hanya saat ada koneksi masuk.
 - **Extensible WASM Plugin System:** Menjalankan ekstensi pihak ketiga secara aman dalam WebAssembly sandbox (`wasmi`) dari file `.wasm` / `.wat` (`ghive plugins`).
 - **Multi-Server Mesh & Centralized Management (`ghive mesh`):** Hubungkan banyak server Gravhive ke dalam jaringan mesh terpadu. Pantau agregat proses dan kesehatan CPU/RAM seluruh node dari satu terminal pusat.
@@ -148,7 +148,23 @@ ghive start "php -S 0.0.0.0:8080 -t public" --name "php-app"
 
 # Menjalankan dari file konfigurasi ekosistem
 ghive start ghive.toml
+
+# Zero-downtime tanpa file .toml (fork mode + L4 proxy + readiness probe)
+ghive start bun --name "web-app" \
+  --cwd /path/to/app \
+  --listen-port 3000 \
+  --cluster-proxy \
+  --internal-port-base 3001 \
+  --health-check "http://127.0.0.1:{port}/healthz" \
+  -- run start
 ```
+
+> **Catatan flag zero-downtime pada `ghive start`:**
+> - `--listen-port <PORT>`: port publik yang dibuka L4 proxy Gravhive.
+> - `--cluster-proxy`: mengaktifkan L4 proxy pada `fork` mode agar mendukung dual-slot reload (wajib disertai `--listen-port`, kecuali sudah diatur di file konfigurasi).
+> - `--internal-port-base <PORT>`: port awal slot worker internal (default: `listen_port + 1`).
+> - `--health-check <URL>`: template URL readiness probe HTTP 2xx; mendukung placeholder `{port}`, `{worker_id}`, dan `{instance_index}` (default CLI: `interval_secs = 1`, `timeout_secs = 2`, `max_retries = 15`).
+> - Aplikasi wajib membaca port listen dari environment variable `PORT` (di-inject otomatis per slot worker oleh Gravhive).
 
 ### 2. Melihat Status & Metrik Real-Time (`ghive list` / `ghive ls`)
 
@@ -180,11 +196,14 @@ ghive stop all
 ghive restart api-gateway
 ghive restart all
 
-# Zero-downtime rolling reload (khusus cluster mode)
+# Zero-downtime rolling reload (cluster mode, atau fork mode dengan --cluster-proxy)
+# Worker baru dijalankan di slot port lain, menunggu readiness probe & drain koneksi aktif
+# sebelum worker lama dihentikan. Jika gagal, worker lama tetap berjalan & CLI exit non-zero.
 ghive reload bun-web
 
-# Kustomisasi reload: jeda stabilisasi (ms) dan batas graceful shutdown (ms)
-ghive reload bun-web --delay 50 --timeout 3000
+# Kustomisasi reload: jeda stabilisasi (ms) dan batas graceful shutdown/drain (ms)
+# Default: --delay 80 --timeout 5000
+ghive reload bun-web --delay 80 --timeout 5000
 
 # Dynamic Process Scaling (tambah/kurang worker runtime tanpa stop aplikasi)
 ghive scale api-gateway 4    # Set tepat 4 worker
@@ -245,14 +264,93 @@ ghive startup
 ghive unstartup
 ```
 
-### 8. Workflow Deployment Otomatis (`ghive deploy`)
+### 8. Workflow Deployment & Zero-Downtime Update (`ghive deploy`)
+
+Gravhive mendukung pipeline deployment biasa maupun **zero-downtime atomic release swap** (tersedia untuk target lokal maupun remote via SSH, serta konfigurasi contoh lengkap di [`examples/zero-downtime.toml`](examples/zero-downtime.toml)).
 
 ```bash
-# Melakukan deployment ke target lingkungan yang didefinisikan di ghive.toml
+# Deploy standar sesuai konfigurasi di ghive.toml
 ghive deploy production
 ghive deploy staging
 ghive deploy local
+
+# Paksa mode zero-downtime (atomic symlink swap + reload)
+ghive deploy production --zero-downtime
+
+# Gunakan file konfigurasi selain ghive.toml
+ghive deploy local --config examples/zero-downtime.toml --zero-downtime
 ```
+
+#### Cara Kerja Zero-Downtime Deploy (Atomic Release Swap)
+
+Struktur direktori di bawah `path` target (khusus Unix/Linux/macOS untuk atomic symlink swap):
+
+```text
+<path>/
+├── source/          # Opsional (dipakai jika `repo` tidak diisi; disalin dengan `cp -a`)
+├── shared/.env      # Opsional (otomatis di-symlink ke `<release>/.env`)
+├── releases/
+│   ├── <id-lama>/
+│   └── <id-baru>/
+└── current -> releases/<id-baru>   # Symlink atomik (rename(2) / mv -Tf)
+```
+
+Urutan eksekusi saat `zero_downtime = true` atau `--zero-downtime`:
+
+1. Menyiapkan direktori rilis baru di `<path>/releases/<id>` (menyalin `<path>/source/.` atau `git clone --depth 1 --branch <branch>` dari `repo`).
+2. Membuat symlink `.env` ke `<path>/shared/.env` bila file tersebut ada.
+3. Menjalankan `pre_deploy` lalu `build_cmd` di dalam direktori rilis baru (jika gagal, direktori rilis baru dihapus dan trafik tidak terganggu).
+4. Mengganti symlink `current` secara atomik ke rilis baru (menolak menimpa file/direktori biasa yang bukan symlink).
+5. Menjalankan `post_deploy` di `current`; jika gagal, symlink `current` di-rollback ke rilis sebelumnya.
+6. Jika `app` diisi, menjalankan `ghive reload <app>` (dengan `reload_timeout_ms` / `reload_delay_ms` bila ditentukan); jika reload gagal, symlink `current` di-rollback otomatis.
+7. Menghapus rilis lama di luar `keep_releases` (default: `3`, minimal `1`; rilis aktif dan rilis sebelumnya tidak pernah dihapus).
+
+#### Ringkasan Field `[deploy.<env>]`
+
+| Field | Default | Keterangan |
+| :--- | :--- | :--- |
+| `path` | *(wajib)* | Direktori dasar deployment (`releases/`, `current`, `source/`, `shared/.env`). |
+| `host` | `"local"` | `"local"` / `"127.0.0.1"` untuk lokal, atau hostname/IP untuk SSH. |
+| `user` | — | Username SSH (untuk deploy remote). |
+| `repo` | — | URL Git repo (wajib jika `<path>/source` tidak ada). |
+| `ref` | `"origin/main"` | Branch/ref Git yang di-clone (prefix `origin/` otomatis dilepas). |
+| `zero_downtime` | `false` | Aktifkan atomic release swap & reload secara default. |
+| `app` | — | Nama aplikasi Gravhive yang di-reload otomatis setelah swap. |
+| `pre_deploy` | — | Perintah hook sebelum build (berjalan di direktori rilis baru). |
+| `build_cmd` | — | Perintah build (mis. `"bun run build:prod"`). |
+| `post_deploy` | — | Perintah hook setelah swap symlink (berjalan di `current`). |
+| `keep_releases` | `3` | Jumlah rilis terbaru yang dipertahankan. |
+| `reload_timeout_ms` | `5000` | Diteruskan ke `ghive reload --timeout`. |
+| `reload_delay_ms` | `80` | Diteruskan ke `ghive reload --delay`. |
+
+#### Contoh Zero-Downtime Tanpa `.toml` (CLI Only)
+
+```bash
+# 1. Start pertama kali (sekali saja) — mis. aplikasi Bun/Node yang membaca env PORT
+ghive start bun --name "news-app" \
+  --cwd /var/www/news-app/current \
+  --listen-port 3000 \
+  --cluster-proxy \
+  --internal-port-base 3001 \
+  --health-check "http://127.0.0.1:{port}/healthz" \
+  -- run start
+
+# 2. Coba cepat menggunakan contoh bawaan (examples/server.js)
+ghive start examples/server.js --name "zdt-demo" \
+  --listen-port 3000 \
+  --cluster-proxy \
+  --health-check "http://127.0.0.1:{port}/healthz"
+
+# 3. Saat update versi baru: build lalu rolling reload tanpa downtime
+(cd /var/www/news-app/current && bun run build:prod)
+ghive reload news-app --timeout 5000 --delay 80
+```
+
+> **Catatan & Tips Operasional:**
+> - **Mekanisme dual-slot port:** `ClusterLoadBalancer` aktif ketika `listen_port` diset, `idle_timeout_secs` tidak diset, dan `exec_mode = "cluster"` (default `cluster_proxy = true`) atau `exec_mode = "fork"` dengan `cluster_proxy = true`. Reload memutar slot port worker (`base_port + idx` ↔ `base_port + instances + idx`, dengan fallback scan hingga `+64` port), menunggu HTTP 2xx pada `health_check` (atau TCP probe jika `health_check` tidak diatur), mengalihkan trafik, menunggu drain koneksi aktif, lalu menghentikan worker lama.
+> - **Syarat aplikasi:** Pastikan aplikasi membaca `process.env.PORT` / `PORT` dan tidak melakukan hardcode port.
+> - **Mode `source/` lokal (`cp -a`):** Jika menggunakan direktori `source/`, `cp -a` akan ikut menyalin `node_modules/` dan dapat memunculkan peringatan pada file Unix socket (mis. `.codegraph/daemon.sock`). Hindari menyimpan file socket aktif di dalam `source/`.
+> - **Upgrade biner:** Jika sebelumnya pernah menginstal `ghive`/`ghived` global, rebuild/install ulang agar daemon mendukung flag dan alur zero-downtime terbaru.
 
 ### 9. Scheduled Background Jobs (`ghive cron`) ⏰
 
@@ -753,7 +851,7 @@ ghive ecosystem toml
 Contoh konfigurasi `ghive.toml`:
 
 ```toml
-# --- Standar Web Application ---
+# --- Standar Web Application (Zero-Downtime Ready) ---
 [app.web-service]
 script = "app.js"
 instances = "max"
@@ -761,7 +859,10 @@ exec_mode = "cluster"
 autorestart = true
 max_memory_restart = "300MB"
 watch = false
-env = { NODE_ENV = "production", PORT = "8080" }
+listen_port = 8080                     # Port publik L4 proxy
+cluster_proxy = true                   # Wajib true jika memakai exec_mode = "fork"
+internal_port_base = 8081              # Port awal slot worker (default: listen_port + 1)
+env = { NODE_ENV = "production" }      # Jangan hardcode PORT agar slot port otomatis dipakai
 
 # Rotasi Log Otomatis & Kompresi
 [app.web-service.log]
@@ -812,15 +913,20 @@ idle_timeout_secs = 300             # Berhenti otomatis setelah 5 menit tidak ad
 # bot_token = "123456:ABC-DEF..."
 # chat_id = "12345678"
 
-# --- Deployment Pipeline ---
+# --- Deployment Pipeline (Zero-Downtime Atomic Release) ---
 [deploy.production]
 user = "deploy"
 host = "192.168.1.50"               # Gunakan "local" atau IP/hostname remote
 repo = "git@github.com:user/app.git"
 path = "/var/www/my-app"
 ref = "origin/main"
-pre_deploy = "echo 'Starting deployment...'"
-post_deploy = "npm install && npm run build && ghive reload all"
+zero_downtime = true
+app = "web-service"                 # Otomatis memicu `ghive reload web-service`
+pre_deploy = "bun install --frozen-lockfile"
+build_cmd = "bun run build:prod"
+keep_releases = 3
+reload_timeout_ms = 5000
+reload_delay_ms = 80
 ```
 
 ---

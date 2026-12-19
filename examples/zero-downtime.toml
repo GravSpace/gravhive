@@ -1,0 +1,53 @@
+# Contoh konfigurasi zero-downtime Gravhive (fork mode + L4 proxy + atomic release)
+# Jalankan aplikasi:
+#   ghive start examples/zero-downtime.toml
+# Deploy lokal dengan atomic release swap + rolling reload:
+#   ghive deploy local --config examples/zero-downtime.toml --zero-downtime
+# Reload manual tanpa downtime:
+#   ghive reload news-template-horizon --timeout 5000 --delay 80
+
+[app.news-template-horizon]
+script = "bun"
+args = ["run", "start"]
+cwd = "/var/www/news-template-horizon/current"
+exec_mode = "fork"
+instances = 1
+autorestart = true
+listen_port = 3000
+cluster_proxy = true
+internal_port_base = 3001
+env = { NODE_ENV = "production" }
+
+# Readiness gate: Gravhive mengganti {port} dengan port slot worker baru.
+# Worker lama tetap melayani trafik sampai endpoint ini mengembalikan HTTP 2xx.
+[app.news-template-horizon.health_check]
+http_path = "http://127.0.0.1:{port}/healthz"
+interval_secs = 1
+timeout_secs = 2
+max_retries = 15
+
+# Deploy lokal (menggunakan /var/www/news-template-horizon/source atau `repo`)
+[deploy.local]
+host = "local"
+path = "/var/www/news-template-horizon"
+zero_downtime = true
+app = "news-template-horizon"
+build_cmd = "bun run build:prod"
+keep_releases = 3
+reload_timeout_ms = 5000
+reload_delay_ms = 80
+
+# Deploy remote via SSH dengan Git clone & shared/.env symlink
+[deploy.production]
+user = "deploy"
+host = "192.168.1.50"
+repo = "git@github.com:org/news-template-horizon.git"
+ref = "origin/main"
+path = "/var/www/news-template-horizon"
+zero_downtime = true
+app = "news-template-horizon"
+pre_deploy = "bun install --frozen-lockfile"
+build_cmd = "bun run build:prod"
+keep_releases = 3
+reload_timeout_ms = 5000
+reload_delay_ms = 80
