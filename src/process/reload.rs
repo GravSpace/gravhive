@@ -153,14 +153,32 @@ impl ProcessManager {
         if let Err(reason) =
             wait_worker_ready(&mut new_worker, stabilization_delay, probe_port, timeout).await
         {
+            let _ = new_worker.stop(timeout).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let stderr_tail: Vec<String> = self
+                .log_hub
+                .get_recent(Some(&candidate.app_name), 30)
+                .into_iter()
+                .filter(|e| e.worker_id == new_id && e.stream == "err")
+                .map(|e| e.message)
+                .collect();
+            let full_reason = if stderr_tail.is_empty() {
+                reason
+            } else {
+                let tail_start = stderr_tail.len().saturating_sub(5);
+                format!(
+                    "{} | stderr: {}",
+                    reason,
+                    stderr_tail[tail_start..].join(" | ")
+                )
+            };
             self.event_journal.record_event(
                 &candidate.app_name,
                 Some(new_id),
                 EventType::HealthcheckFailed,
-                reason,
+                &full_reason,
             );
-            let _ = new_worker.stop(timeout).await;
-            return Err(reason.to_string());
+            return Err(full_reason);
         }
 
         self.cutover_and_drain(
@@ -271,34 +289,41 @@ async fn wait_worker_ready(
     stabilization_delay: Duration,
     fallback_tcp_port: Option<u16>,
     timeout: Duration,
-) -> Result<(), &'static str> {
+) -> Result<(), String> {
     if !stabilization_delay.is_zero() {
         tokio::time::sleep(stabilization_delay).await;
     }
 
-    if matches!(worker.try_wait().await, Ok(Some(_))) {
-        return Err("Replacement worker crashed immediately during reload");
+    if let Ok(Some(status)) = worker.try_wait().await {
+        return Err(format!(
+            "Replacement worker crashed immediately during reload (status: {})",
+            status
+        ));
     }
 
     if let Some(ref hc) = worker.config.health_check {
-        let healthy = crate::health::probe_worker_readiness(worker, hc).await;
-        if !healthy {
-            return Err("Readiness probe failed during rolling reload");
-        }
-        return Ok(());
+        return crate::health::probe_worker_readiness_detail(worker, hc)
+            .await
+            .map_err(|detail| format!("Readiness probe failed during rolling reload: {}", detail));
     }
 
     if let Some(port) = fallback_tcp_port {
         let deadline = Instant::now() + timeout;
         loop {
-            if matches!(worker.try_wait().await, Ok(Some(_))) {
-                return Err("Replacement worker exited before listening on assigned port");
+            if let Ok(Some(status)) = worker.try_wait().await {
+                return Err(format!(
+                    "Replacement worker exited before listening on port {} (status: {})",
+                    port, status
+                ));
             }
             if crate::health::probe_tcp(port, TCP_PROBE_TIMEOUT).await {
                 return Ok(());
             }
             if Instant::now() >= deadline {
-                return Err("Timed out waiting for replacement worker TCP readiness");
+                return Err(format!(
+                    "Timed out waiting for replacement worker TCP readiness on port {}",
+                    port
+                ));
             }
             tokio::time::sleep(TCP_PROBE_INTERVAL).await;
         }

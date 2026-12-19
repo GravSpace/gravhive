@@ -252,7 +252,13 @@ async fn test_reload_aborts_and_keeps_old_worker_when_new_version_fails_healthch
             Duration::from_millis(150),
         )
         .await;
-    assert!(res.is_err(), "reload must return Err when /healthz fails");
+    let err = res
+        .expect_err("reload must return Err when /healthz fails")
+        .to_string();
+    assert!(
+        err.contains("HTTP 500"),
+        "expected HTTP 500 healthcheck failure, got: {err}"
+    );
 
     wait_http_body(listen_port, "v1").await;
 
