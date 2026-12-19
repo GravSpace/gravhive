@@ -24,6 +24,7 @@ pub struct ClusterLoadBalancer {
     pub listen_port: u16,
     upstream_ports: Arc<RwLock<Vec<u16>>>,
     active_conns: ActiveConnMap,
+    connecting_conns: Arc<AtomicUsize>,
     counter: Arc<AtomicUsize>,
     shutdown_tx: watch::Sender<bool>,
 }
@@ -47,11 +48,13 @@ impl ClusterLoadBalancer {
 
         let upstream_ports = Arc::new(RwLock::new(initial_upstreams));
         let active_conns: ActiveConnMap = Arc::new(RwLock::new(HashMap::new()));
+        let connecting_conns = Arc::new(AtomicUsize::new(0));
         let counter = Arc::new(AtomicUsize::new(0));
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
         let upstreams_clone = upstream_ports.clone();
         let active_conns_clone = active_conns.clone();
+        let connecting_conns_clone = connecting_conns.clone();
         let counter_clone = counter.clone();
         let app_c = app_name.clone();
 
@@ -67,14 +70,23 @@ impl ClusterLoadBalancer {
                     res = listener.accept() => {
                         match res {
                             Ok((mut client_stream, client_addr)) => {
-                                let ports = upstreams_clone.read().await.clone();
-                                if ports.is_empty() {
-                                    warn!(
-                                        "[CLUSTER-PROXY] App '{}' received connection from {} but no upstream workers are available",
-                                        app_c, client_addr
-                                    );
-                                    continue;
-                                }
+                                // Increment connecting_conns while holding the upstreams read lock
+                                // so update_upstreams() + wait_for_drain() cannot race ahead of
+                                // connections that already snapshotted an old upstream port.
+                                let (ports, connecting_guard) = {
+                                    let lock = upstreams_clone.read().await;
+                                    let ports = lock.clone();
+                                    if ports.is_empty() {
+                                        warn!(
+                                            "[CLUSTER-PROXY] App '{}' received connection from {} but no upstream workers are available",
+                                            app_c, client_addr
+                                        );
+                                        continue;
+                                    }
+                                    connecting_conns_clone.fetch_add(1, Ordering::AcqRel);
+                                    let guard = ActiveConnGuard(connecting_conns_clone.clone());
+                                    (ports, guard)
+                                };
 
                                 let total = ports.len();
                                 let start_idx = counter_clone.fetch_add(1, Ordering::Relaxed) % total;
@@ -82,6 +94,7 @@ impl ClusterLoadBalancer {
                                 let conns_inner = active_conns_clone.clone();
 
                                 tokio::spawn(async move {
+                                    let connecting_guard = connecting_guard;
                                     // Try connecting to selected upstream, with retry to next upstream if failed
                                     let mut connected_worker = None;
                                     for offset in 0..total {
@@ -102,7 +115,8 @@ impl ClusterLoadBalancer {
                                     }
 
                                     if let Some((mut worker_stream, port)) = connected_worker {
-                                        // Track active connection with RAII guard so panic/disconnect still decrements
+                                        // Register active connection before releasing connecting_guard
+                                        // so wait_for_drain observes the handoff without a gap.
                                         let counter_arc = {
                                             let mut map = conns_inner.write().await;
                                             map.entry(port)
@@ -111,6 +125,7 @@ impl ClusterLoadBalancer {
                                         };
                                         counter_arc.fetch_add(1, Ordering::AcqRel);
                                         let _guard = ActiveConnGuard(counter_arc);
+                                        drop(connecting_guard);
 
                                         debug!(
                                             "[CLUSTER-PROXY] Proxied connection {} -> 127.0.0.1:{} for app '{}'",
@@ -122,6 +137,7 @@ impl ClusterLoadBalancer {
                                         )
                                         .await;
                                     } else {
+                                        drop(connecting_guard);
                                         error!(
                                             "[CLUSTER-PROXY] All upstream workers failed for app '{}'",
                                             app_name_inner
@@ -144,6 +160,7 @@ impl ClusterLoadBalancer {
             listen_port: actual_port,
             upstream_ports,
             active_conns,
+            connecting_conns,
             counter,
             shutdown_tx,
         })
@@ -158,11 +175,14 @@ impl ClusterLoadBalancer {
             .unwrap_or(0)
     }
 
-    /// Waits until in-flight connections on `port` reach zero or `timeout` elapses.
+    /// Waits until pre-cutover connects and in-flight connections on `port` reach zero.
     pub async fn wait_for_drain(&self, port: u16, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         loop {
-            if self.active_connections(port).await == 0 {
+            // Check connecting_conns before active_connections to match release ordering in the proxy task.
+            if self.connecting_conns.load(Ordering::Acquire) == 0
+                && self.active_connections(port).await == 0
+            {
                 return true;
             }
             if Instant::now() >= deadline {

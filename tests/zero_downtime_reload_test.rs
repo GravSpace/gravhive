@@ -10,11 +10,46 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
 
+struct TestCleanup {
+    root: PathBuf,
+    pids: Vec<u32>,
+}
+
+impl TestCleanup {
+    fn new(root: PathBuf) -> Self {
+        fs::create_dir_all(&root).unwrap();
+        Self {
+            root,
+            pids: Vec::new(),
+        }
+    }
+
+    fn track(&mut self, mgr: &ProcessManager) {
+        for item in mgr.list() {
+            if item.pid > 0 && !self.pids.contains(&item.pid) {
+                self.pids.push(item.pid);
+            }
+        }
+    }
+}
+
+impl Drop for TestCleanup {
+    fn drop(&mut self) {
+        for &pid in &self.pids {
+            let _ = nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(pid as i32),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+        }
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
 fn free_port_block() -> (u16, u16) {
     use std::sync::atomic::AtomicU16;
     static NEXT_BASE: AtomicU16 = AtomicU16::new(41000);
 
-    for _ in 0..20 {
+    for _ in 0..100 {
         let p = NEXT_BASE.fetch_add(10, Ordering::Relaxed);
         let l0 = std::net::TcpListener::bind(("0.0.0.0", p));
         let l1 = std::net::TcpListener::bind(("127.0.0.1", p + 1));
@@ -123,9 +158,10 @@ async fn wait_http_body(port: u16, expected: &str) {
 
 #[tokio::test]
 async fn test_reload_fork_with_cluster_proxy_has_zero_failed_requests() {
-    let root = std::env::temp_dir().join(format!("ghive_zd_reload_{}", rand::random::<u64>()));
-    fs::create_dir_all(&root).unwrap();
-    let script = root.join("server.py");
+    let mut cleanup = TestCleanup::new(
+        std::env::temp_dir().join(format!("ghive_zd_reload_{}", rand::random::<u64>())),
+    );
+    let script = cleanup.root.join("server.py");
     write_http_app(&script, "v1", 200);
 
     let (listen_port, base_port) = free_port_block();
@@ -136,6 +172,7 @@ async fn test_reload_fork_with_cluster_proxy_has_zero_failed_requests() {
     {
         let mut mgr = manager.write().await;
         mgr.start_app(cfg).await.expect("start_app failed");
+        cleanup.track(&mgr);
     }
     wait_http_body(listen_port, "v1").await;
 
@@ -171,6 +208,7 @@ async fn test_reload_fork_with_cluster_proxy_has_zero_failed_requests() {
             )
             .await
             .expect("zero-downtime reload should succeed");
+        cleanup.track(&mgr);
         assert_eq!(reloaded, 1);
     }
 
@@ -184,14 +222,14 @@ async fn test_reload_fork_with_cluster_proxy_has_zero_failed_requests() {
     let _ = mgr
         .delete(&TargetSelector::All, Duration::from_secs(1))
         .await;
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[tokio::test]
 async fn test_reload_aborts_and_keeps_old_worker_when_new_version_fails_healthcheck() {
-    let root = std::env::temp_dir().join(format!("ghive_zd_fail_{}", rand::random::<u64>()));
-    fs::create_dir_all(&root).unwrap();
-    let script = root.join("server.py");
+    let mut cleanup = TestCleanup::new(
+        std::env::temp_dir().join(format!("ghive_zd_fail_{}", rand::random::<u64>())),
+    );
+    let script = cleanup.root.join("server.py");
     write_http_app(&script, "v1", 200);
 
     let (listen_port, base_port) = free_port_block();
@@ -203,6 +241,7 @@ async fn test_reload_aborts_and_keeps_old_worker_when_new_version_fails_healthch
     }
 
     mgr.start_app(cfg).await.expect("start_app failed");
+    cleanup.track(&mgr);
     wait_http_body(listen_port, "v1").await;
 
     write_http_app(&script, "v2-broken", 500);
@@ -220,14 +259,14 @@ async fn test_reload_aborts_and_keeps_old_worker_when_new_version_fails_healthch
     let _ = mgr
         .delete(&TargetSelector::All, Duration::from_secs(1))
         .await;
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[tokio::test]
 async fn test_reload_dual_slot_port_never_collides_across_consecutive_reloads() {
-    let root = std::env::temp_dir().join(format!("ghive_zd_slots_{}", rand::random::<u64>()));
-    fs::create_dir_all(&root).unwrap();
-    let script = root.join("server.py");
+    let mut cleanup = TestCleanup::new(
+        std::env::temp_dir().join(format!("ghive_zd_slots_{}", rand::random::<u64>())),
+    );
+    let script = cleanup.root.join("server.py");
     write_http_app(&script, "v1", 200);
 
     let (listen_port, base_port) = free_port_block();
@@ -236,6 +275,7 @@ async fn test_reload_dual_slot_port_never_collides_across_consecutive_reloads() 
     let cfg = make_app_config("horizon-slots", &script, listen_port, base_port);
 
     mgr.start_app(cfg).await.expect("start_app failed");
+    cleanup.track(&mgr);
     wait_http_body(listen_port, "v1").await;
 
     let expected_ports = [base_port + 1, base_port, base_port + 1];
@@ -250,6 +290,7 @@ async fn test_reload_dual_slot_port_never_collides_across_consecutive_reloads() 
             )
             .await
             .expect("consecutive reload should succeed");
+        cleanup.track(&mgr);
         assert_eq!(reloaded, 1);
 
         let balancer = mgr.get_cluster_balancer("horizon-slots").unwrap();
@@ -258,17 +299,23 @@ async fn test_reload_dual_slot_port_never_collides_across_consecutive_reloads() 
         wait_http_body(listen_port, version).await;
 
         // Wait until the backgrounded SIGTERM finishes releasing the old slot port
-        for _ in 0..20 {
+        let mut freed = false;
+        for _ in 0..100 {
             if std::net::TcpListener::bind(("127.0.0.1", prev_port)).is_ok() {
+                freed = true;
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        assert!(
+            freed,
+            "previous slot port {} was not released within 5s",
+            prev_port
+        );
         prev_port = active_ports[0];
     }
 
     let _ = mgr
         .delete(&TargetSelector::All, Duration::from_secs(1))
         .await;
-    let _ = fs::remove_dir_all(&root);
 }
