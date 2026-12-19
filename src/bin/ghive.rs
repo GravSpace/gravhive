@@ -12,8 +12,8 @@ use gravhive::config::{generate_ecosystem_template, parse_config_file};
 use gravhive::detector::detect_runtime;
 use gravhive::ipc::IpcClient;
 use gravhive::model::{
-    format_duration, format_memory_bytes, parse_memory_string, ExecMode, LogStreamType,
-    ProcessConfig, ProcessStatus, TargetSelector,
+    format_duration, format_memory_bytes, parse_memory_string, ExecMode, HealthCheckConfig,
+    LogStreamType, ProcessConfig, ProcessStatus, TargetSelector,
 };
 use gravhive::process::ProcessManager;
 use gravhive::protocol::{Request, Response};
@@ -98,6 +98,22 @@ enum Commands {
         /// Timezone for scheduled cron expression (e.g. "Asia/Jakarta", "UTC", "America/New_York", or "local")
         #[arg(long)]
         cron_timezone: Option<String>,
+
+        /// Public listen port for L4 proxy / zero-downtime port swapping
+        #[arg(long)]
+        listen_port: Option<u16>,
+
+        /// Enable L4 cluster proxy (allows zero-downtime dual-slot reload in fork mode)
+        #[arg(long)]
+        cluster_proxy: bool,
+
+        /// Base internal port for worker slots (defaults to listen_port + 1)
+        #[arg(long)]
+        internal_port_base: Option<u16>,
+
+        /// HTTP readiness probe URL template (e.g. "http://127.0.0.1:{port}/healthz")
+        #[arg(long)]
+        health_check: Option<String>,
     },
 
     /// Run an application directly in foreground mode (ideal for Docker containers as PID 1)
@@ -259,6 +275,10 @@ enum Commands {
         /// Path to ecosystem config file (default: ghive.toml)
         #[arg(short, long, default_value = "ghive.toml")]
         config: PathBuf,
+
+        /// Use atomic release directory swap and zero-downtime reload
+        #[arg(long)]
+        zero_downtime: bool,
     },
 
     /// Manage scheduled cron jobs (list, stop, restart, delete)
@@ -669,19 +689,20 @@ async fn main() -> Result<()> {
         Commands::Deploy {
             environment,
             config,
+            zero_downtime,
         } => {
             let (_, alerts, targets) = gravhive::config::load_ecosystem(&config)?;
             let alert_mgr = alerts.map(gravhive::alerts::AlertManager::new);
             if let Some(target) = targets.get(&environment) {
-                gravhive::deploy::DeployManager::execute_deploy(
+                gravhive::deploy::DeployManager::execute_deploy_with_mode(
                     &environment,
                     target,
                     alert_mgr.as_ref(),
+                    zero_downtime,
                 )?;
             } else {
-                eprintln!(
-                    "{} Environment '{}' not found in {}",
-                    "✗".red().bold(),
+                anyhow::bail!(
+                    "Environment '{}' not found in {}",
                     environment,
                     config.display()
                 );
@@ -943,8 +964,12 @@ async fn main() -> Result<()> {
             ref args,
             ref cron,
             ref cron_timezone,
+            listen_port,
+            cluster_proxy,
+            internal_port_base,
+            ref health_check,
         } if no_daemon => {
-            let configs = prepare_process_configs(
+            let mut configs = prepare_process_configs(
                 target,
                 name.clone(),
                 instances.clone(),
@@ -958,6 +983,13 @@ async fn main() -> Result<()> {
                 args.clone(),
                 cron.clone(),
                 cron_timezone.clone(),
+            )?;
+            apply_zdt_flags(
+                &mut configs,
+                listen_port,
+                cluster_proxy,
+                internal_port_base,
+                health_check.as_deref(),
             )?;
             run_foreground(configs).await?;
             return Ok(());
@@ -1203,9 +1235,13 @@ async fn main() -> Result<()> {
             args,
             cron,
             cron_timezone,
+            listen_port,
+            cluster_proxy,
+            internal_port_base,
+            health_check,
         } => {
             let is_cron = cron.is_some();
-            let configs = prepare_process_configs(
+            let mut configs = prepare_process_configs(
                 &target,
                 name,
                 instances,
@@ -1219,6 +1255,13 @@ async fn main() -> Result<()> {
                 args,
                 cron,
                 cron_timezone,
+            )?;
+            apply_zdt_flags(
+                &mut configs,
+                listen_port,
+                cluster_proxy,
+                internal_port_base,
+                health_check.as_deref(),
             )?;
 
             for cfg in configs {
@@ -1264,6 +1307,10 @@ async fn main() -> Result<()> {
                 readiness_delay_ms: Some(delay),
             })
             .await?;
+            if let Response::Error { message } = resp {
+                eprintln!("{} {}", "✗".red().bold(), message);
+                anyhow::bail!("{}", message);
+            }
             print_response(resp);
             print_process_table(false).await?;
         }
@@ -1678,6 +1725,41 @@ async fn main() -> Result<()> {
         _ => {}
     }
 
+    Ok(())
+}
+
+fn apply_zdt_flags(
+    configs: &mut [ProcessConfig],
+    listen_port: Option<u16>,
+    cluster_proxy: bool,
+    internal_port_base: Option<u16>,
+    health_check: Option<&str>,
+) -> Result<()> {
+    if cluster_proxy && listen_port.is_none() && configs.iter().any(|c| c.listen_port.is_none()) {
+        anyhow::bail!("--cluster-proxy requires --listen-port");
+    }
+    if listen_port.is_some() || cluster_proxy || internal_port_base.is_some() || health_check.is_some() {
+        for cfg in configs.iter_mut() {
+            if let Some(p) = listen_port {
+                cfg.listen_port = Some(p);
+            }
+            if cluster_proxy {
+                cfg.cluster_proxy = Some(true);
+            }
+            if let Some(base) = internal_port_base {
+                cfg.internal_port_base = Some(base);
+            }
+            if let Some(url) = health_check {
+                cfg.health_check = Some(HealthCheckConfig {
+                    http_path: Some(url.to_string()),
+                    tcp_port: None,
+                    interval_secs: 1,
+                    timeout_secs: 2,
+                    max_retries: 15,
+                });
+            }
+        }
+    }
     Ok(())
 }
 

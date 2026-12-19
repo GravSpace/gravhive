@@ -14,6 +14,13 @@ pub struct DeployTarget {
     pub git_ref: String,
     pub pre_deploy: Option<String>,
     pub post_deploy: Option<String>,
+    #[serde(default)]
+    pub zero_downtime: bool,
+    pub app: Option<String>,
+    pub build_cmd: Option<String>,
+    pub keep_releases: Option<usize>,
+    pub reload_timeout_ms: Option<u64>,
+    pub reload_delay_ms: Option<u64>,
 }
 
 fn default_ref() -> String {
@@ -27,6 +34,15 @@ impl DeployManager {
         env_name: &str,
         target: &DeployTarget,
         alert_mgr: Option<&AlertManager>,
+    ) -> Result<()> {
+        Self::execute_deploy_with_mode(env_name, target, alert_mgr, false)
+    }
+
+    pub fn execute_deploy_with_mode(
+        env_name: &str,
+        target: &DeployTarget,
+        alert_mgr: Option<&AlertManager>,
+        force_zero_downtime: bool,
     ) -> Result<()> {
         println!("\n{}", "─".repeat(60).cyan());
         println!(
@@ -42,11 +58,13 @@ impl DeployManager {
             .unwrap_or("local")
             .eq_ignore_ascii_case("local")
             || target.host.as_deref().unwrap_or("") == "127.0.0.1";
+        let use_zero_downtime = target.zero_downtime || force_zero_downtime;
 
-        let result = if is_local {
-            Self::execute_local(env_name, target)
-        } else {
-            Self::execute_remote(env_name, target)
+        let result = match (use_zero_downtime, is_local) {
+            (true, true) => crate::deploy_release::execute_local_zero_downtime(target),
+            (true, false) => crate::deploy_release::execute_remote_zero_downtime(target),
+            (false, true) => Self::execute_local(env_name, target),
+            (false, false) => Self::execute_remote(env_name, target),
         };
 
         match &result {
@@ -207,7 +225,7 @@ impl DeployManager {
     }
 }
 
-fn validate_safe_arg(val: &str, field_name: &str) -> Result<()> {
+pub(crate) fn validate_safe_arg(val: &str, field_name: &str) -> Result<()> {
     if val.chars().any(|c| ";|&$`\n\r><\"'\\".contains(c)) {
         bail!(
             "Security validation error: deployment field '{}' contains prohibited shell metacharacters: '{}'",

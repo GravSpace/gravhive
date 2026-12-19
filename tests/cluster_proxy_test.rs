@@ -71,3 +71,63 @@ async fn test_cluster_l4_load_balancer_round_robin() {
     // 6. Test shutdown
     balancer.shutdown();
 }
+
+#[tokio::test]
+async fn test_active_connections_and_wait_for_drain() {
+    use tokio::sync::Notify;
+    use std::sync::Arc;
+
+    let release = Arc::new(Notify::new());
+    let release_srv = release.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            release_srv.notified().await;
+            let _ = stream.write_all(b"DONE\n").await;
+        }
+    });
+
+    let balancer = ClusterLoadBalancer::start("drain-test".to_string(), 0, vec![upstream_port])
+        .await
+        .expect("Failed to start load balancer");
+    let lb_port = balancer.listen_port;
+
+    let mut client = TcpStream::connect(format!("127.0.0.1:{}", lb_port))
+        .await
+        .expect("Failed to connect to load balancer");
+
+    // Wait briefly until proxy connects upstream and registers active connection
+    let mut saw_active = false;
+    for _ in 0..20 {
+        if balancer.active_connections(upstream_port).await == 1 {
+            saw_active = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(saw_active, "Expected active connection count of 1");
+
+    // Must time out while connection is still open
+    assert!(
+        !balancer
+            .wait_for_drain(upstream_port, Duration::from_millis(120))
+            .await
+    );
+
+    // Release server and close client -> drain must succeed promptly
+    release.notify_one();
+    let mut buf = [0u8; 16];
+    let n = client.read(&mut buf).await.unwrap();
+    assert_eq!(&buf[..n], b"DONE\n");
+    drop(client);
+
+    assert!(
+        balancer
+            .wait_for_drain(upstream_port, Duration::from_millis(1000))
+            .await
+    );
+    assert_eq!(balancer.active_connections(upstream_port).await, 0);
+
+    balancer.shutdown();
+}

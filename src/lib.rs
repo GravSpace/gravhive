@@ -4,6 +4,7 @@ pub mod common;
 pub mod config;
 pub mod cron;
 pub mod deploy;
+pub mod deploy_release;
 pub mod detector;
 pub mod doctor;
 pub mod env_loader;

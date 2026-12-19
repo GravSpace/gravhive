@@ -12,12 +12,13 @@ use tracing::{error, info, warn};
 
 pub struct ProcessManager {
     apps: HashMap<String, ProcessConfig>,
-    workers: Vec<Worker>,
-    next_id: u32,
-    log_hub: LogHub,
-    alert_manager: Option<AlertManager>,
-    event_journal: EventJournal,
-    cluster_balancers: HashMap<String, std::sync::Arc<crate::cluster_proxy::ClusterLoadBalancer>>,
+    pub(super) workers: Vec<Worker>,
+    pub(super) next_id: u32,
+    pub(super) log_hub: LogHub,
+    pub(super) alert_manager: Option<AlertManager>,
+    pub(super) event_journal: EventJournal,
+    pub(super) cluster_balancers:
+        HashMap<String, std::sync::Arc<crate::cluster_proxy::ClusterLoadBalancer>>,
 }
 
 impl ProcessManager {
@@ -97,9 +98,12 @@ impl ProcessManager {
 
         self.apps.insert(app_name.clone(), config.clone());
 
-        let cluster_proxy_enabled = config.exec_mode == ExecMode::Cluster
-            && config.listen_port.is_some()
-            && config.cluster_proxy.unwrap_or(true);
+        let cluster_proxy_enabled = config.listen_port.is_some()
+            && config.idle_timeout_secs.is_none()
+            && match config.exec_mode {
+                ExecMode::Cluster => config.cluster_proxy.unwrap_or(true),
+                ExecMode::Fork => config.cluster_proxy.unwrap_or(false),
+            };
 
         let mut upstream_ports = Vec::new();
         let base_port = config
@@ -286,118 +290,6 @@ impl ProcessManager {
             }
         }
         Ok(affected)
-    }
-
-    pub async fn reload(
-        &mut self,
-        target: &TargetSelector,
-        timeout: Duration,
-        stabilization_delay: Duration,
-    ) -> Result<usize> {
-        // Zero-Downtime Rolling Reload
-        // Target can be a cluster app
-        let target_workers: Vec<(u32, String, usize, ProcessConfig)> = self
-            .workers
-            .iter()
-            .filter(|w| matches_target(w, target))
-            .map(|w| (w.id, w.app_name.clone(), w.instance_index, w.config.clone()))
-            .collect();
-
-        if target_workers.is_empty() {
-            bail!("No workers found for target: {}", target);
-        }
-
-        let mut reloaded_count = 0;
-
-        for (old_id, app_name, instance_idx, config) in target_workers {
-            info!(
-                "Rolling reload: spawning new worker for app '{}' (index {})",
-                app_name, instance_idx
-            );
-
-            // 1. Spawn new replacement worker
-            let new_id = self.next_id;
-            self.next_id += 1;
-
-            let mut new_worker = Worker::new(
-                new_id,
-                app_name.clone(),
-                instance_idx,
-                config,
-                self.log_hub.clone(),
-            );
-
-            if let Err(e) = new_worker.spawn().await {
-                error!("Failed to spawn replacement worker: {}", e);
-                continue;
-            }
-
-            // 2. Allow brief readiness stabilization & verify process is still alive
-            if !stabilization_delay.is_zero() {
-                tokio::time::sleep(stabilization_delay).await;
-            }
-
-            // Health check: did the replacement worker crash immediately on boot?
-            let crashed = matches!(new_worker.try_wait().await, Ok(Some(_)));
-
-            if crashed {
-                error!(
-                    "Replacement worker #{} crashed immediately during reload! Aborting replacement for instance {} to preserve uptime.",
-                    new_id, instance_idx
-                );
-                continue;
-            }
-
-            // Active readiness probe if configured
-            if let Some(ref hc) = new_worker.config.health_check {
-                let healthy = crate::health::probe_worker_readiness(&new_worker, hc).await;
-                if !healthy {
-                    error!(
-                        "Replacement worker #{} failed readiness probe during reload! Aborting replacement for instance {} to preserve uptime.",
-                        new_id, instance_idx
-                    );
-                    self.event_journal.record_event(
-                        &app_name,
-                        Some(new_id),
-                        EventType::HealthcheckFailed,
-                        "Readiness probe failed during rolling reload",
-                    );
-                    let _ = new_worker.stop(timeout).await;
-                    continue;
-                }
-            }
-
-            // 3. Gracefully stop old worker in background so reload doesn't block
-            if let Some(pos) = self.workers.iter().position(|w| w.id == old_id) {
-                let mut old_worker = self.workers.remove(pos);
-                tokio::spawn(async move {
-                    let _ = old_worker.stop(timeout).await;
-                });
-            }
-
-            self.event_journal.record_event(
-                &app_name,
-                Some(new_id),
-                EventType::Reloaded,
-                &format!(
-                    "Rolling reload replaced worker #{} with #{}",
-                    old_id, new_id
-                ),
-            );
-
-            self.workers.push(new_worker);
-            self.update_cluster_proxy_upstreams(&app_name).await;
-            reloaded_count += 1;
-        }
-
-        if let Some(ref alerts) = self.alert_manager {
-            alerts.send(AlertEvent::ReloadSuccess {
-                app: format!("{}", target),
-                count: reloaded_count,
-            });
-        }
-
-        Ok(reloaded_count)
     }
 
     pub async fn scale(&mut self, app_name: &str, target_spec: &str) -> Result<(usize, usize)> {
@@ -850,7 +742,7 @@ impl ProcessManager {
     }
 }
 
-fn matches_target(worker: &Worker, target: &TargetSelector) -> bool {
+pub(super) fn matches_target(worker: &Worker, target: &TargetSelector) -> bool {
     match target {
         TargetSelector::All => true,
         TargetSelector::Id(id) => worker.id == *id,

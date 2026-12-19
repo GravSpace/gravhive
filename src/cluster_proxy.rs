@@ -1,15 +1,29 @@
 use anyhow::{Context, Result};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, RwLock};
 use tracing::{debug, error, info, warn};
+
+type ActiveConnMap = Arc<RwLock<HashMap<u16, Arc<AtomicUsize>>>>;
+
+/// RAII guard that decrements an upstream port's active connection counter on drop.
+struct ActiveConnGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// Universal L4 Cluster TCP Load Balancer using Round-Robin distribution across worker instances.
 pub struct ClusterLoadBalancer {
     pub app_name: String,
     pub listen_port: u16,
     upstream_ports: Arc<RwLock<Vec<u16>>>,
+    active_conns: ActiveConnMap,
     counter: Arc<AtomicUsize>,
     shutdown_tx: watch::Sender<bool>,
 }
@@ -32,10 +46,12 @@ impl ClusterLoadBalancer {
         );
 
         let upstream_ports = Arc::new(RwLock::new(initial_upstreams));
+        let active_conns: ActiveConnMap = Arc::new(RwLock::new(HashMap::new()));
         let counter = Arc::new(AtomicUsize::new(0));
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
         let upstreams_clone = upstream_ports.clone();
+        let active_conns_clone = active_conns.clone();
         let counter_clone = counter.clone();
         let app_c = app_name.clone();
 
@@ -63,6 +79,7 @@ impl ClusterLoadBalancer {
                                 let total = ports.len();
                                 let start_idx = counter_clone.fetch_add(1, Ordering::Relaxed) % total;
                                 let app_name_inner = app_c.clone();
+                                let conns_inner = active_conns_clone.clone();
 
                                 tokio::spawn(async move {
                                     // Try connecting to selected upstream, with retry to next upstream if failed
@@ -85,6 +102,16 @@ impl ClusterLoadBalancer {
                                     }
 
                                     if let Some((mut worker_stream, port)) = connected_worker {
+                                        // Track active connection with RAII guard so panic/disconnect still decrements
+                                        let counter_arc = {
+                                            let mut map = conns_inner.write().await;
+                                            map.entry(port)
+                                                .or_insert_with(|| Arc::new(AtomicUsize::new(0)))
+                                                .clone()
+                                        };
+                                        counter_arc.fetch_add(1, Ordering::AcqRel);
+                                        let _guard = ActiveConnGuard(counter_arc);
+
                                         debug!(
                                             "[CLUSTER-PROXY] Proxied connection {} -> 127.0.0.1:{} for app '{}'",
                                             client_addr, port, app_name_inner
@@ -116,9 +143,33 @@ impl ClusterLoadBalancer {
             app_name,
             listen_port: actual_port,
             upstream_ports,
+            active_conns,
             counter,
             shutdown_tx,
         })
+    }
+
+    pub async fn active_connections(&self, port: u16) -> usize {
+        self.active_conns
+            .read()
+            .await
+            .get(&port)
+            .map(|c| c.load(Ordering::Acquire))
+            .unwrap_or(0)
+    }
+
+    /// Waits until in-flight connections on `port` reach zero or `timeout` elapses.
+    pub async fn wait_for_drain(&self, port: u16, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.active_connections(port).await == 0 {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
     }
 
     pub async fn update_upstreams(&self, new_ports: Vec<u16>) {
