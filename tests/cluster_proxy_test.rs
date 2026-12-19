@@ -74,8 +74,8 @@ async fn test_cluster_l4_load_balancer_round_robin() {
 
 #[tokio::test]
 async fn test_active_connections_and_wait_for_drain() {
-    use tokio::sync::Notify;
     use std::sync::Arc;
+    use tokio::sync::Notify;
 
     let release = Arc::new(Notify::new());
     let release_srv = release.clone();

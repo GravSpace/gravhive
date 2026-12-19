@@ -62,7 +62,11 @@ pub fn atomic_swap_symlink(link_path: &Path, target_dir: &Path) -> Result<()> {
 }
 
 /// Removes oldest release directories beyond `keep`, never deleting `protected` targets.
-pub fn prune_old_releases(releases_dir: &Path, keep: usize, protected: &[PathBuf]) -> Result<usize> {
+pub fn prune_old_releases(
+    releases_dir: &Path,
+    keep: usize,
+    protected: &[PathBuf],
+) -> Result<usize> {
     if !releases_dir.is_dir() {
         return Ok(0);
     }
@@ -84,7 +88,9 @@ pub fn prune_old_releases(releases_dir: &Path, keep: usize, protected: &[PathBuf
     let removable = entries.len() - keep_count;
     let mut removed = 0usize;
     for path in entries.into_iter().take(removable) {
-        let is_protected = protected.iter().any(|p| p == &path || p.file_name() == path.file_name());
+        let is_protected = protected
+            .iter()
+            .any(|p| p == &path || p.file_name() == path.file_name());
         if is_protected {
             continue;
         }
@@ -279,12 +285,20 @@ fn run_local_reload(app: &str, timeout_ms: Option<u64>, delay_ms: Option<u64>) -
     if let Some(d) = delay_ms {
         cmd.arg("--delay").arg(d.to_string());
     }
-    println!("{} Triggering zero-downtime reload for '{}'", "↻".cyan(), app);
+    println!(
+        "{} Triggering zero-downtime reload for '{}'",
+        "↻".cyan(),
+        app
+    );
     let status = cmd
         .status()
         .with_context(|| format!("Failed to execute reload for '{}'", app))?;
     if !status.success() {
-        bail!("Zero-downtime reload for '{}' failed with status: {}", app, status);
+        bail!(
+            "Zero-downtime reload for '{}' failed with status: {}",
+            app,
+            status
+        );
     }
     Ok(())
 }

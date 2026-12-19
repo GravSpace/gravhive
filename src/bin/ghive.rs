@@ -1738,7 +1738,11 @@ fn apply_zdt_flags(
     if cluster_proxy && listen_port.is_none() && configs.iter().any(|c| c.listen_port.is_none()) {
         anyhow::bail!("--cluster-proxy requires --listen-port");
     }
-    if listen_port.is_some() || cluster_proxy || internal_port_base.is_some() || health_check.is_some() {
+    if listen_port.is_some()
+        || cluster_proxy
+        || internal_port_base.is_some()
+        || health_check.is_some()
+    {
         for cfg in configs.iter_mut() {
             if let Some(p) = listen_port {
                 cfg.listen_port = Some(p);
