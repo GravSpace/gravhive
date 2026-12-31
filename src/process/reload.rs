@@ -389,12 +389,18 @@ mod tests {
 
     #[test]
     fn test_effective_base_port_and_pick_replacement_port_ping_pong() {
-        assert_eq!(effective_base_port(&sample_config(Some(8080), Some(18080), None)), 18080);
+        assert_eq!(
+            effective_base_port(&sample_config(Some(8080), Some(18080), None)),
+            18080
+        );
         assert_eq!(
             effective_base_port(&sample_config(Some(8080), Some(18080), Some(19000))),
             19000
         );
-        assert_eq!(effective_base_port(&sample_config(Some(8080), None, None)), 8081);
+        assert_eq!(
+            effective_base_port(&sample_config(Some(8080), None, None)),
+            8081
+        );
 
         // Bind ephemeral ports to pick an unused base pair reliably
         let probe_a = TcpListener::bind(("127.0.0.1", 0)).unwrap();

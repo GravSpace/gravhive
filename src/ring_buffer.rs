@@ -39,8 +39,7 @@ impl<'a> LogFilter<'a> {
         // When targeting a specific worker ID, require exact app_name match so
         // cron logs (which also use worker_id 0) never leak into worker #0 logs.
         if let Some(wid) = self.worker_id {
-            return entry.worker_id == wid
-                && self.app_name.is_none_or(|app| entry.app_name == app);
+            return entry.worker_id == wid && self.app_name.is_none_or(|app| entry.app_name == app);
         }
         match self.app_name {
             None => true,

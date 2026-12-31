@@ -45,7 +45,8 @@ where
             }
 
             if let Some(ref mut f) = file {
-                bytes_written = bytes_written.saturating_add(write_log_line(f, &mut fmt_buf, now, &line));
+                bytes_written =
+                    bytes_written.saturating_add(write_log_line(f, &mut fmt_buf, now, &line));
             }
 
             cfg.log_hub.push(LogEntry {
