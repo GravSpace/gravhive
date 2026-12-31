@@ -17,7 +17,7 @@ use jiff_cron::Schedule;
 use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::Arc;
-use tokio::sync::RwLock;
+use tokio::sync::{Notify, RwLock};
 use tracing::info;
 
 #[derive(Clone)]
@@ -25,6 +25,7 @@ pub struct CronManager {
     jobs: Arc<RwLock<HashMap<String, CronJob>>>,
     default_timezone: Arc<RwLock<String>>,
     log_hub: LogHubProxy,
+    notify: Arc<Notify>,
 }
 
 type LogHubProxy = crate::ring_buffer::LogHub;
@@ -43,6 +44,7 @@ impl CronManager {
             jobs: Arc::new(RwLock::new(HashMap::new())),
             default_timezone: Arc::new(RwLock::new(canonical_tz)),
             log_hub,
+            notify: Arc::new(Notify::new()),
         }
     }
 
@@ -73,6 +75,7 @@ impl CronManager {
         }
 
         let _ = self.save_to_disk().await;
+        self.notify.notify_one();
         info!(
             "[CRON] Set default timezone to '{}' ({})",
             canonical_tz, offset
@@ -212,6 +215,7 @@ impl CronManager {
             next_run
         );
         self.jobs.write().await.insert(name.to_string(), job);
+        self.notify.notify_one();
         Ok(())
     }
 
@@ -273,6 +277,7 @@ impl CronManager {
             }
         };
         let _ = self.save_to_disk().await;
+        self.notify.notify_one();
         Ok(count)
     }
 
@@ -303,6 +308,7 @@ impl CronManager {
             }
         };
         let _ = self.save_to_disk().await;
+        self.notify.notify_one();
         Ok(count)
     }
 
@@ -322,6 +328,7 @@ impl CronManager {
             }
         };
         let _ = self.save_to_disk().await;
+        self.notify.notify_one();
         Ok(count)
     }
 
@@ -349,6 +356,6 @@ impl CronManager {
     }
 
     pub fn start_loop(self) {
-        runner::spawn_cron_loop(self.jobs, self.default_timezone, self.log_hub);
+        runner::spawn_cron_loop(self.jobs, self.default_timezone, self.log_hub, self.notify);
     }
 }

@@ -1,18 +1,15 @@
 use crate::detector::detect_runtime;
-use crate::model::{ExecMode, LogEntry, ProcessConfig, ProcessStatus};
+use crate::model::{ExecMode, ProcessConfig, ProcessStatus};
 use crate::ring_buffer::LogHub;
 use anyhow::{Context, Result};
 use jiff::Timestamp;
 use nix::sys::signal::{kill, Signal};
 use nix::unistd::Pid;
-use std::fs::OpenOptions;
-use std::io::Write;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
@@ -217,80 +214,36 @@ impl Worker {
 
         // Spawn stdout reader
         if let Some(pipe) = stdout {
-            let log_hub_c = log_hub.clone();
-            let app_name_c = app_name.clone();
-            let out_file_c = out_log_file.clone();
-            tokio::spawn(async move {
-                let mut reader = BufReader::new(pipe).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
-                    let entry = LogEntry {
-                        timestamp: Timestamp::now(),
-                        app_name: app_name_c.clone(),
-                        worker_id,
-                        stream: "out".to_string(),
-                        message: line.clone(),
-                    };
-                    log_hub_c.push(entry);
-
-                    // Automatic log rotation check
-                    if let Some(max_bytes) = max_rotate_size {
-                        let _ = crate::log_rotate::check_and_rotate_file(
-                            &out_file_c,
-                            max_bytes,
-                            rotate_keep,
-                            compress,
-                        );
-                    }
-
-                    // Write to file
-                    if let Ok(mut f) = OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(&out_file_c)
-                    {
-                        let _ = writeln!(f, "[{}] {}", Timestamp::now(), line);
-                    }
-                }
-            });
+            super::log_pipe::spawn_log_pipe(
+                pipe,
+                super::log_pipe::LogPipeConfig {
+                    app_name: app_name.clone(),
+                    worker_id,
+                    stream: "out",
+                    file_path: out_log_file,
+                    max_rotate_size,
+                    rotate_keep,
+                    compress,
+                    log_hub: log_hub.clone(),
+                },
+            );
         }
 
         // Spawn stderr reader
         if let Some(pipe) = stderr {
-            let log_hub_c = log_hub;
-            let app_name_c = app_name;
-            let err_file_c = err_log_file.clone();
-            tokio::spawn(async move {
-                let mut reader = BufReader::new(pipe).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
-                    let entry = LogEntry {
-                        timestamp: Timestamp::now(),
-                        app_name: app_name_c.clone(),
-                        worker_id,
-                        stream: "err".to_string(),
-                        message: line.clone(),
-                    };
-                    log_hub_c.push(entry);
-
-                    // Automatic log rotation check
-                    if let Some(max_bytes) = max_rotate_size {
-                        let _ = crate::log_rotate::check_and_rotate_file(
-                            &err_file_c,
-                            max_bytes,
-                            rotate_keep,
-                            compress,
-                        );
-                    }
-
-                    // Write to file
-                    if let Ok(mut f) = OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(&err_file_c)
-                    {
-                        let _ = writeln!(f, "[{}] {}", Timestamp::now(), line);
-                    }
-                }
-            });
+            super::log_pipe::spawn_log_pipe(
+                pipe,
+                super::log_pipe::LogPipeConfig {
+                    app_name,
+                    worker_id,
+                    stream: "err",
+                    file_path: err_log_file,
+                    max_rotate_size,
+                    rotate_keep,
+                    compress,
+                    log_hub,
+                },
+            );
         }
 
         *self.child.lock().await = Some(child);

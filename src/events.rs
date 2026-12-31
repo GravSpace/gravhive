@@ -87,17 +87,18 @@ impl EventJournal {
 
     pub fn get_events(&self, target_app: Option<&str>, limit: usize) -> Vec<LifecycleEvent> {
         let buf = self.buffer.read().unwrap();
-        let iter = buf.iter().filter(|e| {
-            if let Some(app) = target_app {
-                e.app_name == app
-            } else {
-                true
-            }
-        });
-
-        let total = iter.clone().count();
-        let skip = total.saturating_sub(limit);
-        iter.skip(skip).cloned().collect()
+        let mut results: Vec<LifecycleEvent> = buf
+            .iter()
+            .rev()
+            .filter(|e| match target_app {
+                Some(app) => e.app_name == app,
+                None => true,
+            })
+            .take(limit)
+            .cloned()
+            .collect();
+        results.reverse();
+        results
     }
 
     pub fn clear(&self) {
@@ -133,6 +134,11 @@ mod tests {
         assert_eq!(api_only.len(), 2);
         assert_eq!(api_only[0].details, "PID 1234");
         assert_eq!(api_only[1].details, "Backoff 200ms");
+
+        let last_two = journal.get_events(None, 2);
+        assert_eq!(last_two.len(), 2);
+        assert_eq!(last_two[0].details, "Exit code 1");
+        assert_eq!(last_two[1].details, "Backoff 200ms");
     }
 
     #[test]

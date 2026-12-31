@@ -1,3 +1,4 @@
+mod log_pipe;
 pub mod manager;
 mod reload;
 pub mod worker;

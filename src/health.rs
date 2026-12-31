@@ -51,9 +51,12 @@ pub async fn probe_http(url: &str, timeout: Duration) -> bool {
 
 /// Probes a TCP port on localhost and returns true if connection is accepted.
 pub async fn probe_tcp(port: u16, timeout: Duration) -> bool {
-    let addr = format!("127.0.0.1:{}", port);
     matches!(
-        tokio::time::timeout(timeout, TcpStream::connect(&addr)).await,
+        tokio::time::timeout(
+            timeout,
+            TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
+        )
+        .await,
         Ok(Ok(_))
     )
 }

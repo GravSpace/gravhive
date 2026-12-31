@@ -47,6 +47,7 @@ async fn monit_loop<B: ratatui::backend::Backend>(terminal: &mut Terminal<B>) ->
     let mut processes: Vec<ProcessItem> = Vec::new();
     let mut recent_logs: Vec<String> = Vec::new();
     let mut status_msg = String::new();
+    let mut dirty = true;
 
     loop {
         // Poll process list every 1 second
@@ -68,70 +69,79 @@ async fn monit_loop<B: ratatui::backend::Backend>(terminal: &mut Terminal<B>) ->
                         recent_logs = logs_preview;
                     }
                 }
+                dirty = true;
             }
             last_fetch = Instant::now();
         }
 
-        let sel = selected_idx;
-        let procs = processes.clone();
-        let logs = recent_logs.clone();
-        let s_msg = status_msg.clone();
+        if dirty {
+            let sel = selected_idx;
+            terminal
+                .draw(|f| {
+                    render_ui(f, &processes, sel, &recent_logs, &status_msg);
+                })
+                .map_err(|e| anyhow::anyhow!("Terminal draw error: {}", e))?;
+            dirty = false;
+        }
 
-        terminal
-            .draw(|f| {
-                render_ui(f, &procs, sel, &logs, &s_msg);
-            })
-            .map_err(|e| anyhow::anyhow!("Terminal draw error: {}", e))?;
-
-        // Handle user keyboard events
+        // Handle user keyboard and resize events
         if event::poll(Duration::from_millis(150))? {
-            if let Event::Key(key) = event::read()? {
-                match key.code {
-                    KeyCode::Char('q') | KeyCode::Esc => break,
-                    KeyCode::Up | KeyCode::Char('k') => {
-                        if selected_idx > 0 {
-                            selected_idx -= 1;
-                            last_fetch = Instant::now() - Duration::from_secs(10);
-                        }
-                    }
-                    KeyCode::Down | KeyCode::Char('j') => {
-                        if !processes.is_empty() && selected_idx < processes.len() - 1 {
-                            selected_idx += 1;
-                            last_fetch = Instant::now() - Duration::from_secs(10);
-                        }
-                    }
-                    KeyCode::Char('r') => {
-                        if let Some(target) = processes.get(selected_idx) {
-                            let _ = IpcClient::send_request(Request::Restart(TargetSelector::Id(
-                                target.id,
-                            )))
-                            .await;
-                            status_msg = format!("Restart triggered for #{}", target.id);
-                            last_fetch = Instant::now() - Duration::from_secs(10);
-                        }
-                    }
-                    KeyCode::Char('s') => {
-                        if let Some(target) = processes.get(selected_idx) {
-                            let _ = IpcClient::send_request(Request::Stop(TargetSelector::Id(
-                                target.id,
-                            )))
-                            .await;
-                            status_msg = format!("Stop triggered for #{}", target.id);
-                            last_fetch = Instant::now() - Duration::from_secs(10);
-                        }
-                    }
-                    KeyCode::Char('d') => {
-                        if let Some(target) = processes.get(selected_idx) {
-                            let _ = IpcClient::send_request(Request::Delete(TargetSelector::Id(
-                                target.id,
-                            )))
-                            .await;
-                            status_msg = format!("Delete triggered for #{}", target.id);
-                            last_fetch = Instant::now() - Duration::from_secs(10);
-                        }
-                    }
-                    _ => {}
+            match event::read()? {
+                Event::Resize(_, _) => {
+                    dirty = true;
                 }
+                Event::Key(key) => {
+                    dirty = true;
+                    match key.code {
+                        KeyCode::Char('q') | KeyCode::Esc => break,
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            if selected_idx > 0 {
+                                selected_idx -= 1;
+                                last_fetch = Instant::now() - Duration::from_secs(10);
+                            }
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            if !processes.is_empty() && selected_idx < processes.len() - 1 {
+                                selected_idx += 1;
+                                last_fetch = Instant::now() - Duration::from_secs(10);
+                            }
+                        }
+                        KeyCode::Char('r') => {
+                            if let Some(target) = processes.get(selected_idx) {
+                                let _ = IpcClient::send_request(Request::Restart(
+                                    TargetSelector::Id(target.id),
+                                ))
+                                .await;
+                                status_msg = format!("Restart triggered for #{}", target.id);
+                                last_fetch = Instant::now() - Duration::from_secs(10);
+                            }
+                        }
+                        KeyCode::Char('s') => {
+                            if let Some(target) = processes.get(selected_idx) {
+                                let _ = IpcClient::send_request(Request::Stop(TargetSelector::Id(
+                                    target.id,
+                                )))
+                                .await;
+                                status_msg = format!("Stop triggered for #{}", target.id);
+                                last_fetch = Instant::now() - Duration::from_secs(10);
+                            }
+                        }
+                        KeyCode::Char('d') => {
+                            if let Some(target) = processes.get(selected_idx) {
+                                let _ = IpcClient::send_request(Request::Delete(
+                                    TargetSelector::Id(target.id),
+                                ))
+                                .await;
+                                status_msg = format!("Delete triggered for #{}", target.id);
+                                last_fetch = Instant::now() - Duration::from_secs(10);
+                            }
+                        }
+                        _ => {
+                            dirty = false;
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }

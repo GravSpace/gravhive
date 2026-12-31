@@ -219,7 +219,7 @@ enum Commands {
         target: Option<String>,
 
         /// Number of initial lines to display
-        #[arg(short = 'n', long, default_value = "50")]
+        #[arg(short = 'n', long, visible_alias = "tail", default_value = "50")]
         lines: usize,
 
         /// Keep listening and streaming live logs
@@ -495,7 +495,7 @@ pub enum CronAction {
         name: Option<String>,
 
         /// Number of recent lines to display
-        #[arg(short = 'n', long, default_value = "50")]
+        #[arg(short = 'n', long, visible_alias = "tail", default_value = "50")]
         lines: usize,
 
         /// Stream logs in real-time
@@ -656,7 +656,7 @@ fn detect_webhook_type(url: &str) -> WebhookType {
     }
 }
 
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     ensure_dirs()?;
@@ -1417,6 +1417,12 @@ async fn main() -> Result<()> {
                         config.max_memory_restart.map(format_memory_bytes)
                     );
                     println!("  Watch:          {}", config.watch);
+                    if let Some(lp) = config.listen_port {
+                        println!("  Listen Port:    {}", lp);
+                    }
+                    if let Some(tp) = config.target_port {
+                        println!("  Target Port:    {}", tp);
+                    }
 
                     if !config.env.is_empty() {
                         println!("\n  Environment Variables:");

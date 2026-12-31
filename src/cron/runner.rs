@@ -69,11 +69,14 @@ pub(crate) fn spawn_cron_loop(
     jobs: Arc<RwLock<HashMap<String, CronJob>>>,
     default_timezone: Arc<RwLock<String>>,
     log_hub: LogHub,
+    notify: Arc<tokio::sync::Notify>,
 ) {
     tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(Duration::from_secs(1));
         loop {
-            ticker.tick().await;
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
             let to_run = collect_due_jobs(&jobs, &default_timezone).await;
 
             for (name, cmd_str, args, ctx) in to_run {
@@ -83,8 +86,37 @@ pub(crate) fn spawn_cron_loop(
                     run_single_job(name, cmd_str, args, ctx, log_hub, jobs_lock).await;
                 });
             }
+
+            match next_wait_duration(&jobs).await {
+                Some(wait) => {
+                    tokio::select! {
+                        _ = tokio::time::sleep(wait) => {}
+                        _ = &mut notified => {}
+                    }
+                }
+                None => notified.await,
+            }
         }
     });
+}
+
+async fn next_wait_duration(jobs: &Arc<RwLock<HashMap<String, CronJob>>>) -> Option<Duration> {
+    const MAX_SLEEP: Duration = Duration::from_secs(60);
+    let now = Timestamp::now();
+    let lock = jobs.read().await;
+    let mut soonest: Option<i64> = None;
+
+    for job in lock.values() {
+        if job.paused {
+            continue;
+        }
+        if let Some(next) = job.next_run {
+            let diff_ms = (next.as_millisecond() - now.as_millisecond()).max(0);
+            soonest = Some(soonest.map_or(diff_ms, |s| s.min(diff_ms)));
+        }
+    }
+
+    soonest.map(|ms| Duration::from_millis(ms as u64).min(MAX_SLEEP))
 }
 
 async fn collect_due_jobs(

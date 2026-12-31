@@ -1,4 +1,4 @@
-use super::manager::{matches_target, ProcessManager};
+use super::manager::{effective_base_port, matches_target, ProcessManager};
 use crate::alerts::AlertEvent;
 use crate::events::EventType;
 use crate::model::{ProcessConfig, ProcessStatus, TargetSelector};
@@ -106,10 +106,12 @@ impl ProcessManager {
 
         if has_balancer {
             let used_ports = self.used_worker_ports();
-            let base_port = config
-                .internal_port_base
-                .or_else(|| config.listen_port.map(|p| p + 1))
-                .unwrap_or(8081);
+            // Anchor base_port to the original app config so previous slot swaps never shift it.
+            let base_port = self
+                .apps
+                .get(&candidate.app_name)
+                .map(effective_base_port)
+                .unwrap_or_else(|| effective_base_port(&config));
             let instances = config.instances.max(1);
             let new_port = pick_replacement_port(
                 candidate.old_port,
@@ -229,9 +231,13 @@ impl ProcessManager {
 
         if let Some(pos) = self.workers.iter().position(|w| w.id == old_id) {
             let mut old_worker = self.workers.remove(pos);
-            tokio::spawn(async move {
-                let _ = old_worker.stop(timeout).await;
-            });
+            // Await stop after drain so the old slot port is released before the next reload.
+            if let Err(e) = old_worker.stop(timeout).await {
+                warn!(
+                    "[app: {}] Failed to stop old worker #{} cleanly: {}",
+                    app_name, old_id, e
+                );
+            }
         }
     }
 
@@ -330,4 +336,77 @@ async fn wait_worker_ready(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::ExecMode;
+    use std::collections::HashMap;
+
+    fn sample_config(
+        listen_port: Option<u16>,
+        target_port: Option<u16>,
+        internal_port_base: Option<u16>,
+    ) -> ProcessConfig {
+        ProcessConfig {
+            name: "api".to_string(),
+            script: "node".to_string(),
+            args: vec![],
+            cwd: None,
+            exec_mode: ExecMode::Cluster,
+            instances: 1,
+            autorestart: true,
+            max_restarts: 5,
+            restart_delay_ms: 100,
+            max_memory_restart: None,
+            watch: false,
+            watch_paths: vec![],
+            watch_ignore: vec![],
+            env: HashMap::new(),
+            interpreter: None,
+            out_log: None,
+            err_log: None,
+            cron: None,
+            cron_timezone: None,
+            user: None,
+            group: None,
+            cgroup_memory_max: None,
+            cgroup_cpu_max: None,
+            cgroup_pids_max: None,
+            listen_port,
+            target_port,
+            cluster_proxy: Some(true),
+            internal_port_base,
+            idle_timeout_secs: None,
+            idle_mode: None,
+            log_rotate_max_size: None,
+            log_rotate_keep: None,
+            log_compress: true,
+            health_check: None,
+        }
+    }
+
+    #[test]
+    fn test_effective_base_port_and_pick_replacement_port_ping_pong() {
+        assert_eq!(effective_base_port(&sample_config(Some(8080), Some(18080), None)), 18080);
+        assert_eq!(
+            effective_base_port(&sample_config(Some(8080), Some(18080), Some(19000))),
+            19000
+        );
+        assert_eq!(effective_base_port(&sample_config(Some(8080), None, None)), 8081);
+
+        // Bind ephemeral ports to pick an unused base pair reliably
+        let probe_a = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let base_port = probe_a.local_addr().unwrap().port();
+        drop(probe_a);
+        let slot_b = base_port + 1;
+        let used = HashSet::from([base_port]);
+        let next = pick_replacement_port(Some(base_port), base_port, 1, 0, &used);
+        assert_eq!(next, Some(slot_b));
+
+        let used_b = HashSet::from([slot_b]);
+        let back = pick_replacement_port(Some(slot_b), base_port, 1, 0, &used_b);
+        assert_eq!(back, Some(base_port));
+    }
 }

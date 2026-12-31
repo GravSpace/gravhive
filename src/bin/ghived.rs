@@ -19,7 +19,7 @@ use tokio::sync::RwLock;
 use tracing::info;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
-#[tokio::main]
+#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> Result<()> {
     // Setup logging
     tracing_subscriber::registry()
@@ -154,12 +154,15 @@ async fn main() -> Result<()> {
         watchdog.run_loop().await;
     });
 
-    // Spawn Zombie Process Reaper Loop
+    // Spawn event-driven Zombie Process Reaper on Unix (0 idle wake-ups)
+    #[cfg(unix)]
     tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(Duration::from_secs(2));
-        loop {
-            ticker.tick().await;
-            gravhive::process::reap_zombies();
+        if let Ok(mut sigchld) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())
+        {
+            while sigchld.recv().await.is_some() {
+                gravhive::process::reap_zombies();
+            }
         }
     });
 

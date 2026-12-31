@@ -228,7 +228,7 @@ impl Doctor {
     fn check_system_resources() -> Vec<DiagnosticItem> {
         let mut list = Vec::new();
         use sysinfo::System;
-        let mut sys = System::new_all();
+        let mut sys = System::new();
         sys.refresh_memory();
 
         let total_ram_mb = sys.total_memory() / (1024 * 1024);

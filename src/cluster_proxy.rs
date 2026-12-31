@@ -99,8 +99,12 @@ impl ClusterLoadBalancer {
                                     let mut connected_worker = None;
                                     for offset in 0..total {
                                         let target_port = ports[(start_idx + offset) % total];
-                                        let target_addr = format!("127.0.0.1:{}", target_port);
-                                        match TcpStream::connect(&target_addr).await {
+                                        match TcpStream::connect((
+                                            std::net::Ipv4Addr::LOCALHOST,
+                                            target_port,
+                                        ))
+                                        .await
+                                        {
                                             Ok(stream) => {
                                                 connected_worker = Some((stream, target_port));
                                                 break;

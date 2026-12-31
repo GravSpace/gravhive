@@ -4,7 +4,7 @@ use crate::process::ProcessManager;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
-use sysinfo::{ProcessesToUpdate, System};
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 use tokio::sync::RwLock;
 use tracing::warn;
 
@@ -13,6 +13,9 @@ pub struct Watchdog {
     system: System,
     interval: Duration,
     alert_manager: Option<AlertManager>,
+    raw_pids: Vec<u32>,
+    pids_buf: Vec<Pid>,
+    metrics_buf: HashMap<u32, (f32, u64)>,
 }
 
 impl Watchdog {
@@ -21,13 +24,14 @@ impl Watchdog {
         interval_secs: u64,
         alert_manager: Option<AlertManager>,
     ) -> Self {
-        let mut system = System::new();
-        system.refresh_processes(ProcessesToUpdate::All, true);
         Self {
             manager,
-            system,
+            system: System::new(),
             interval: Duration::from_secs(interval_secs),
             alert_manager,
+            raw_pids: Vec::new(),
+            pids_buf: Vec::new(),
+            metrics_buf: HashMap::new(),
         }
     }
 
@@ -36,22 +40,39 @@ impl Watchdog {
         loop {
             ticker.tick().await;
 
-            // 1. Refresh system processes
-            self.system.refresh_processes(ProcessesToUpdate::All, true);
+            // 1. Collect active managed worker PIDs only; skip sysinfo scan when idle.
+            {
+                let mgr = self.manager.read().await;
+                mgr.fill_active_pids(&mut self.raw_pids);
+            }
+            if self.raw_pids.is_empty() {
+                continue;
+            }
 
-            // 2. Collect metrics for all active pids
-            let mut pids_metrics = HashMap::new();
-            for (pid, process) in self.system.processes() {
-                let pid_u32 = pid.as_u32();
-                let cpu = process.cpu_usage();
-                let memory = process.memory(); // in bytes
-                pids_metrics.insert(pid_u32, (cpu, memory));
+            self.pids_buf.clear();
+            self.pids_buf
+                .extend(self.raw_pids.iter().copied().map(Pid::from_u32));
+
+            // 2. Refresh CPU and RSS only for managed PIDs.
+            let refresh_kind = ProcessRefreshKind::nothing().with_cpu().with_memory();
+            self.system.refresh_processes_specifics(
+                ProcessesToUpdate::Some(&self.pids_buf),
+                true,
+                refresh_kind,
+            );
+
+            self.metrics_buf.clear();
+            for &pid in &self.pids_buf {
+                if let Some(process) = self.system.process(pid) {
+                    self.metrics_buf
+                        .insert(pid.as_u32(), (process.cpu_usage(), process.memory()));
+                }
             }
 
             // 3. Update metrics and check for crashes
             let exceeding_workers = {
                 let mut mgr = self.manager.write().await;
-                mgr.update_metrics(&pids_metrics);
+                mgr.update_metrics(&self.metrics_buf);
                 mgr.check_health_and_restart().await;
                 mgr.get_workers_exceeding_memory()
             };

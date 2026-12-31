@@ -11,7 +11,7 @@ use std::time::Duration;
 use tracing::{error, info, warn};
 
 pub struct ProcessManager {
-    apps: HashMap<String, ProcessConfig>,
+    pub(super) apps: HashMap<String, ProcessConfig>,
     pub(super) workers: Vec<Worker>,
     pub(super) next_id: u32,
     pub(super) log_hub: LogHub,
@@ -106,10 +106,7 @@ impl ProcessManager {
             };
 
         let mut upstream_ports = Vec::new();
-        let base_port = config
-            .internal_port_base
-            .or_else(|| config.listen_port.map(|p| p + 1))
-            .unwrap_or(8081);
+        let base_port = effective_base_port(&config);
 
         let mut started_ids = Vec::new();
         let mut first_spawn_error = None;
@@ -451,6 +448,13 @@ impl ProcessManager {
             .collect()
     }
 
+    pub fn worker_app_name(&self, id: u32) -> Option<&str> {
+        self.workers
+            .iter()
+            .find(|w| w.id == id)
+            .map(|w| w.app_name.as_str())
+    }
+
     pub fn describe(
         &self,
         target: &TargetSelector,
@@ -589,6 +593,17 @@ impl ProcessManager {
                             worker.app_name, worker.id, e
                         );
                     }
+                }
+            }
+        }
+    }
+
+    pub fn fill_active_pids(&self, out: &mut Vec<u32>) {
+        out.clear();
+        for worker in &self.workers {
+            if matches!(worker.status, ProcessStatus::Online | ProcessStatus::Idle) {
+                if let Some(pid) = worker.pid {
+                    out.push(pid);
                 }
             }
         }
@@ -740,6 +755,14 @@ impl ProcessManager {
         }
         Ok(count)
     }
+}
+
+pub(super) fn effective_base_port(config: &ProcessConfig) -> u16 {
+    config
+        .internal_port_base
+        .or(config.target_port)
+        .or_else(|| config.listen_port.map(|p| p + 1))
+        .unwrap_or(8081)
 }
 
 pub(super) fn matches_target(worker: &Worker, target: &TargetSelector) -> bool {

@@ -1,7 +1,58 @@
-use crate::model::LogEntry;
+use crate::model::{LogEntry, LogStreamType};
 use std::collections::VecDeque;
 use std::sync::{Arc, RwLock};
 use tokio::sync::broadcast;
+
+pub struct LogFilter<'a> {
+    pub app_name: Option<&'a str>,
+    pub worker_id: Option<u32>,
+    pub stream: LogStreamType,
+    cron_prefixed: Option<String>,
+}
+
+impl<'a> LogFilter<'a> {
+    pub fn new(app_name: Option<&'a str>, worker_id: Option<u32>, stream: LogStreamType) -> Self {
+        let cron_prefixed = if worker_id.is_none() {
+            app_name
+                .filter(|a| *a != "cron" && !a.starts_with("cron:"))
+                .map(|a| format!("cron:{}", a))
+        } else {
+            None
+        };
+        Self {
+            app_name,
+            worker_id,
+            stream,
+            cron_prefixed,
+        }
+    }
+
+    pub fn matches(&self, entry: &LogEntry) -> bool {
+        let stream_ok = match self.stream {
+            LogStreamType::All => true,
+            LogStreamType::Stdout => entry.stream == "out",
+            LogStreamType::Stderr => entry.stream == "err",
+        };
+        if !stream_ok {
+            return false;
+        }
+        // When targeting a specific worker ID, require exact app_name match so
+        // cron logs (which also use worker_id 0) never leak into worker #0 logs.
+        if let Some(wid) = self.worker_id {
+            return entry.worker_id == wid
+                && self.app_name.is_none_or(|app| entry.app_name == app);
+        }
+        match self.app_name {
+            None => true,
+            Some("cron") => entry.app_name.starts_with("cron:"),
+            Some(app) if app.starts_with("cron:") => entry.app_name == app,
+            Some(app) => {
+                entry.app_name == app
+                    || self.cron_prefixed.as_deref() == Some(entry.app_name.as_str())
+            }
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct LogHub {
@@ -21,35 +72,40 @@ impl LogHub {
     }
 
     pub fn push(&self, entry: LogEntry) {
+        let for_tx = if self.tx.receiver_count() > 0 {
+            Some(entry.clone())
+        } else {
+            None
+        };
         {
             let mut buf = self.buffer.write().unwrap();
             if buf.len() >= self.max_size {
                 buf.pop_front();
             }
-            buf.push_back(entry.clone());
+            buf.push_back(entry);
         }
-        // Broadcast to any active subscribers (ignore if no receivers)
-        let _ = self.tx.send(entry);
+        // Broadcast only when active subscribers exist.
+        if let Some(tx_entry) = for_tx {
+            let _ = self.tx.send(tx_entry);
+        }
     }
 
     pub fn get_recent(&self, app_name: Option<&str>, limit: usize) -> Vec<LogEntry> {
+        let filter = LogFilter::new(app_name, None, LogStreamType::All);
+        self.get_recent_filtered(&filter, limit)
+    }
+
+    pub fn get_recent_filtered(&self, filter: &LogFilter<'_>, limit: usize) -> Vec<LogEntry> {
         let buf = self.buffer.read().unwrap();
-        let iter = buf.iter().filter(|e| {
-            if let Some(app) = app_name {
-                if app == "cron" {
-                    e.app_name.starts_with("cron:")
-                } else if app.starts_with("cron:") {
-                    e.app_name == app
-                } else {
-                    e.app_name == app || e.app_name == format!("cron:{}", app)
-                }
-            } else {
-                true
-            }
-        });
-        let total = iter.clone().count();
-        let skip = total.saturating_sub(limit);
-        iter.skip(skip).cloned().collect()
+        let mut results: Vec<LogEntry> = buf
+            .iter()
+            .rev()
+            .filter(|e| filter.matches(e))
+            .take(limit)
+            .cloned()
+            .collect();
+        results.reverse();
+        results
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<LogEntry> {
@@ -113,5 +169,61 @@ mod tests {
         // 5. All logs
         let all_logs = hub.get_recent(None, 10);
         assert_eq!(all_logs.len(), 3);
+
+        // 6. Limit keeps most recent entries in chronological order
+        let latest_two = hub.get_recent(None, 2);
+        assert_eq!(latest_two.len(), 2);
+        assert_eq!(latest_two[0].message, "Backup DB created");
+        assert_eq!(latest_two[1].message, "Cleanup failed: disk full");
+    }
+
+    #[test]
+    fn test_ring_buffer_worker_id_excludes_other_apps_and_cron() {
+        let hub = LogHub::new(50);
+        for (app_name, worker_id, message) in [
+            ("web-api", 0, "web worker 0"),
+            ("web-api", 1, "web worker 1"),
+            ("other-app", 0, "other worker 0"),
+            ("cron:web-api", 0, "cron sharing name and id 0"),
+        ] {
+            hub.push(LogEntry {
+                timestamp: Timestamp::now(),
+                app_name: app_name.to_string(),
+                worker_id,
+                stream: "out".to_string(),
+                message: message.to_string(),
+            });
+        }
+
+        let filter = LogFilter::new(Some("web-api"), Some(0), LogStreamType::All);
+        let logs = hub.get_recent_filtered(&filter, 10);
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].message, "web worker 0");
+    }
+
+    #[test]
+    fn test_ring_buffer_stream_filter_before_limit() {
+        let hub = LogHub::new(50);
+        hub.push(LogEntry {
+            timestamp: Timestamp::now(),
+            app_name: "web-api".to_string(),
+            worker_id: 0,
+            stream: "err".to_string(),
+            message: "old error".to_string(),
+        });
+        for i in 0..5 {
+            hub.push(LogEntry {
+                timestamp: Timestamp::now(),
+                app_name: "web-api".to_string(),
+                worker_id: 0,
+                stream: "out".to_string(),
+                message: format!("stdout {}", i),
+            });
+        }
+
+        let filter = LogFilter::new(Some("web-api"), Some(0), LogStreamType::Stderr);
+        let logs = hub.get_recent_filtered(&filter, 2);
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].message, "old error");
     }
 }

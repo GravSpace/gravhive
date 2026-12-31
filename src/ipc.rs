@@ -1,10 +1,10 @@
 use crate::alerts::{AlertConfig, AlertEvent, AlertManager};
 use crate::common::socket_path;
 use crate::cron::CronManager;
-use crate::model::{LogEntry, LogStreamType, TargetSelector};
+use crate::model::{LogEntry, TargetSelector};
 use crate::process::ProcessManager;
 use crate::protocol::{Request, Response};
-use crate::ring_buffer::LogHub;
+use crate::ring_buffer::{LogFilter, LogHub};
 use crate::socket_activation::SocketActivationManager;
 use crate::wasm::WasmPluginManager;
 use crate::watcher::FileWatcher;
@@ -455,36 +455,41 @@ async fn handle_client(
                 follow,
                 stream,
             } => {
-                let app_filter = match target {
-                    Some(TargetSelector::Name(name)) => Some(name),
-                    _ => None,
-                };
-
-                let recent = log_hub.get_recent(app_filter.as_deref(), lines);
-                for entry in recent {
-                    if matches_stream(&entry, stream) {
-                        let resp = Response::LogLine(entry);
-                        writer.send(serde_json::to_string(&resp)?).await?;
+                let resolved_filter: Option<(Option<String>, Option<u32>)> = match target {
+                    None | Some(TargetSelector::All) => Some((None, None)),
+                    Some(TargetSelector::Name(name)) => Some((Some(name), None)),
+                    Some(TargetSelector::Id(id)) => {
+                        let app_name = {
+                            let mgr = manager.read().await;
+                            mgr.worker_app_name(id).map(str::to_owned)
+                        };
+                        match app_name {
+                            Some(name) => Some((Some(name), Some(id))),
+                            None => {
+                                let resp = Response::Error {
+                                    message: format!("Process matching ID:{} not found", id),
+                                };
+                                writer.send(serde_json::to_string(&resp)?).await?;
+                                None
+                            }
+                        }
                     }
+                };
+                let Some((app_filter, worker_id_filter)) = resolved_filter else {
+                    continue;
+                };
+                let filter = LogFilter::new(app_filter.as_deref(), worker_id_filter, stream);
+
+                let recent = log_hub.get_recent_filtered(&filter, lines);
+                for entry in recent {
+                    let resp = Response::LogLine(entry);
+                    writer.send(serde_json::to_string(&resp)?).await?;
                 }
 
                 if follow {
                     let mut rx = log_hub.subscribe();
                     while let Ok(entry) = rx.recv().await {
-                        let matches_app = match &app_filter {
-                            Some(app) => {
-                                if app == "cron" {
-                                    entry.app_name.starts_with("cron:")
-                                } else if app.starts_with("cron:") {
-                                    &entry.app_name == app
-                                } else {
-                                    &entry.app_name == app
-                                        || entry.app_name == format!("cron:{}", app)
-                                }
-                            }
-                            None => true,
-                        };
-                        if matches_app && matches_stream(&entry, stream) {
+                        if filter.matches(&entry) {
                             let resp = Response::LogLine(entry);
                             if writer.send(serde_json::to_string(&resp)?).await.is_err() {
                                 break; // Client disconnected
@@ -834,14 +839,6 @@ async fn handle_client(
     Ok(())
 }
 
-fn matches_stream(entry: &LogEntry, stream: LogStreamType) -> bool {
-    match stream {
-        LogStreamType::All => true,
-        LogStreamType::Stdout => entry.stream == "out",
-        LogStreamType::Stderr => entry.stream == "err",
-    }
-}
-
 pub struct IpcClient;
 
 impl IpcClient {
@@ -898,6 +895,9 @@ impl IpcClient {
                 }
                 Ok(Response::Ok { message }) if message == "END_OF_LOGS" => {
                     break;
+                }
+                Ok(Response::Error { message }) => {
+                    bail!("{}", message);
                 }
                 _ => {}
             }

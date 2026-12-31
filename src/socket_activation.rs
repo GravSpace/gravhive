@@ -15,6 +15,7 @@ pub const MAX_CONCURRENT_SOCKET_CONNECTIONS: usize = 1024;
 pub struct SocketActivationManager {
     manager: Arc<RwLock<ProcessManager>>,
     proxies: Arc<RwLock<HashMap<u16, ProxyEntry>>>,
+    activity_notify: Arc<Notify>,
 }
 
 #[allow(dead_code)]
@@ -35,6 +36,7 @@ impl SocketActivationManager {
         Self {
             manager,
             proxies: Arc::new(RwLock::new(HashMap::new())),
+            activity_notify: Arc::new(Notify::new()),
         }
     }
 
@@ -47,7 +49,7 @@ impl SocketActivationManager {
         idle_mode: IdleMode,
     ) -> Result<()> {
         // If already registered for this port, check if config matches
-        {
+        let is_initially_online = {
             let mut lock = self.proxies.write().await;
             if lock.contains_key(&listen_port) {
                 debug!(
@@ -77,10 +79,15 @@ impl SocketActivationManager {
             };
 
             lock.insert(listen_port, entry);
+            is_initially_online
+        };
+        if is_initially_online {
+            self.activity_notify.notify_one();
         }
 
         let manager = self.manager.clone();
         let proxies = self.proxies.clone();
+        let activity_notify = self.activity_notify.clone();
         let app = app_name.to_string();
 
         info!(
@@ -127,6 +134,7 @@ impl SocketActivationManager {
                         );
 
                         let mgr = manager.clone();
+                        let activity_notify = activity_notify.clone();
                         let app_c = app.clone();
                         let target_p = target_port;
 
@@ -198,6 +206,7 @@ impl SocketActivationManager {
                                     is_running_arc.store(true, Ordering::SeqCst);
                                     is_waking_up_arc.store(false, Ordering::SeqCst);
                                     wake_notify_arc.notify_waiters();
+                                    activity_notify.notify_one();
                                     debug!(
                                         "[SOCKET-ACTIVATION] App '{}' wake-up signal completed in {:?}",
                                         app_c,
@@ -216,14 +225,14 @@ impl SocketActivationManager {
                             }
 
                             // 2. Wait for worker to be ready on target_port using adaptive micro-polling
-                            let target_addr = format!("127.0.0.1:{}", target_p);
+                            let target_addr = (std::net::Ipv4Addr::LOCALHOST, target_p);
                             let mut upstream_conn = None;
                             let start_wait = Instant::now();
                             let mut poll_interval = Duration::from_millis(1);
                             let max_poll_interval = Duration::from_millis(50);
 
                             while start_wait.elapsed() < Duration::from_secs(5) {
-                                if let Ok(s) = TcpStream::connect(&target_addr).await {
+                                if let Ok(s) = TcpStream::connect(target_addr).await {
                                     upstream_conn = Some(s);
                                     break;
                                 }
@@ -234,8 +243,8 @@ impl SocketActivationManager {
                             // 3. Proxy bytes bidirectionally
                             if let Some(mut upstream_stream) = upstream_conn {
                                 debug!(
-                                    "[SOCKET-ACTIVATION] Connected to upstream {} for '{}' in {:?}",
-                                    target_addr,
+                                    "[SOCKET-ACTIVATION] Connected to upstream 127.0.0.1:{} for '{}' in {:?}",
+                                    target_p,
                                     app_c,
                                     start_wait.elapsed()
                                 );
@@ -250,8 +259,8 @@ impl SocketActivationManager {
                                 *la = Instant::now();
                             } else {
                                 warn!(
-                                    "[SOCKET-ACTIVATION] Timed out waiting for app '{}' on {}",
-                                    app_c, target_addr
+                                    "[SOCKET-ACTIVATION] Timed out waiting for app '{}' on 127.0.0.1:{}",
+                                    app_c, target_p
                                 );
                             }
                         });
@@ -308,25 +317,35 @@ impl SocketActivationManager {
     pub fn start_idle_checker(&self) {
         let proxies = self.proxies.clone();
         let manager = self.manager.clone();
+        let activity_notify = self.activity_notify.clone();
 
         tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_secs(1));
             loop {
-                ticker.tick().await;
+                let notified = activity_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
 
-                let ports_to_idle: Vec<(u16, String, IdleMode)> = {
+                let (any_running, ports_to_idle) = {
                     let lock = proxies.read().await;
+                    let mut running = false;
                     let mut ports = Vec::new();
                     for (port, entry) in lock.iter() {
                         if entry.is_running.load(Ordering::SeqCst) {
+                            running = true;
                             let last_act = *entry.last_active.read().await;
                             if last_act.elapsed() >= entry.idle_timeout {
                                 ports.push((*port, entry.app_name.clone(), entry.idle_mode));
                             }
                         }
                     }
-                    ports
+                    (running, ports)
                 };
+
+                if !any_running {
+                    // Sleep with zero timer wake-ups until a proxy becomes active.
+                    notified.await;
+                    continue;
+                }
 
                 for (port, app_name, mode) in ports_to_idle {
                     info!(
@@ -354,6 +373,8 @@ impl SocketActivationManager {
                         entry.is_running.store(false, Ordering::SeqCst);
                     }
                 }
+
+                tokio::time::sleep(Duration::from_secs(1)).await;
             }
         });
     }
